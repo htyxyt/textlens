@@ -246,6 +246,42 @@ struct SourceBoundary {
     end: String,
 }
 
+struct BoundaryFilter {
+    markers: Vec<String>,
+    pending: String,
+}
+
+impl BoundaryFilter {
+    fn push(&mut self, delta: &str) -> String {
+        self.pending.push_str(delta);
+        let mut output = String::new();
+        loop {
+            if self.pending.is_empty() {
+                break;
+            }
+            if let Some(marker) = self
+                .markers
+                .iter()
+                .find(|marker| self.pending.starts_with(marker.as_str()))
+            {
+                self.pending.drain(..marker.len());
+                continue;
+            }
+            if self
+                .markers
+                .iter()
+                .any(|marker| marker.starts_with(&self.pending))
+            {
+                break;
+            }
+            let ch = self.pending.chars().next().unwrap();
+            output.push(ch);
+            self.pending.drain(..ch.len_utf8());
+        }
+        output
+    }
+}
+
 impl SourceBoundary {
     fn from_seed(seed: &str, counter: usize) -> Self {
         let safe_seed: String = seed
@@ -1534,6 +1570,23 @@ impl ActionService {
         let delta_trace = Arc::clone(&prepared.trace);
         let marker_trace = Arc::clone(&prepared.trace);
         let ticket = prepared.ticket.clone();
+        let boundary = choose_source_boundary(
+            &prepared.session_data.frozen_request.source_text,
+            &ticket.request_id,
+        );
+        let has_boundary = prepared.session_data.last_messages.iter().any(|message| {
+            message.role == ChatRole::System
+                && message.content.contains(&boundary.begin)
+                && message.content.contains(&boundary.end)
+        });
+        let mut filter = BoundaryFilter {
+            markers: if has_boundary {
+                vec![boundary.begin, boundary.end]
+            } else {
+                Vec::new()
+            },
+            pending: String::new(),
+        };
         let result = if content_type.contains("application/json") {
             consume_json_response_for(
                 codec,
@@ -1543,6 +1596,10 @@ impl ActionService {
                 headers_at,
                 config,
                 |delta| {
+                    let delta = filter.push(&delta);
+                    if delta.is_empty() {
+                        return ControlFlow::Continue(());
+                    }
                     let now = tokio::time::Instant::now();
                     let control = self.submit_delta_control(app, &ticket, delta, now);
                     if matches!(control, ControlFlow::Continue(())) {
@@ -1566,6 +1623,10 @@ impl ActionService {
                 headers_at,
                 config,
                 |delta| {
+                    let delta = filter.push(&delta);
+                    if delta.is_empty() {
+                        return ControlFlow::Continue(());
+                    }
                     let now = tokio::time::Instant::now();
                     let control = self.submit_delta_control(app, &ticket, delta, now);
                     if matches!(control, ControlFlow::Continue(())) {
@@ -1585,6 +1646,14 @@ impl ActionService {
             )
             .await
         };
+        if !filter.pending.is_empty() {
+            let _ = self.submit_delta_control(
+                app,
+                &ticket,
+                filter.pending,
+                tokio::time::Instant::now(),
+            );
+        }
         result
     }
 
@@ -3345,6 +3414,25 @@ mod tests {
         assert_ne!(selected, first);
         assert!(!source.contains(&selected.begin));
         assert!(!source.contains(&selected.end));
+    }
+
+    #[test]
+    fn boundary_filter_handles_split_markers_and_preserves_other_text() {
+        let boundary = SourceBoundary::from_seed("test", 0);
+        let input = format!(
+            "{}翻译🙂{} unrelated <<<TEXTLENS_SOURCE_other_BEGIN>>>",
+            boundary.begin, boundary.end
+        );
+        let mut filter = BoundaryFilter {
+            markers: vec![boundary.begin, boundary.end],
+            pending: String::new(),
+        };
+        let mut output = String::new();
+        for ch in input.chars() {
+            output.push_str(&filter.push(&ch.to_string()));
+        }
+        output.push_str(&filter.pending);
+        assert_eq!(output, "翻译🙂 unrelated <<<TEXTLENS_SOURCE_other_BEGIN>>>");
     }
 
     #[test]
